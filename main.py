@@ -319,6 +319,30 @@ def telegram_send(message: str) -> bool:
     return False
 
 
+def telegram_send_to(chat_id: Any, message: str) -> bool:
+    """Send a message to a specific chat_id (used for command replies)."""
+    if not TELEGRAM_TOKEN:
+        return False
+    url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
+    payload = json.dumps({
+        "chat_id": chat_id,
+        "text": message,
+        "parse_mode": "HTML",
+        "disable_web_page_preview": True,
+    }).encode("utf-8")
+    try:
+        req = Request(url, data=payload, headers={"Content-Type": "application/json"})
+        with urlopen(req, timeout=15) as response:
+            result = json.loads(response.read().decode("utf-8"))
+        if not result.get("ok"):
+            log.warning("Telegram menolak pesan ke chat %s: %s", chat_id, result)
+            return False
+        return True
+    except (HTTPError, URLError, TimeoutError, OSError) as exc:
+        log.warning("Telegram gagal kirim ke chat %s: %s", chat_id, exc)
+        return False
+
+
 def ai_commentary(context: Dict[str, Any]) -> str:
     """Optional explanation only. Never changes score, direction, SL or TP."""
     if not AI_ENABLED or not AI_API_KEY:
@@ -1325,6 +1349,48 @@ def run_bot() -> None:
         target=lifecycle_worker, name="signal-lifecycle", daemon=True
     )
     monitor_thread.start()
+
+    # Telegram command polling — handles /ping and other incoming commands
+    def telegram_polling_worker() -> None:
+        if not TELEGRAM_TOKEN:
+            return
+        offset = 0
+        while not STOP_EVENT.is_set():
+            try:
+                req = Request(
+                    f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/getUpdates?offset={offset}&timeout=30",
+                    headers={"Content-Type": "application/json"},
+                )
+                with urlopen(req, timeout=40) as response:
+                    data = json.loads(response.read().decode("utf-8"))
+                updates = data.get("result", [])
+                for update in updates:
+                    offset = update.get("update_id", 0) + 1
+                    msg = update.get("message", {})
+                    text = msg.get("text", "").strip()
+                    if not text:
+                        continue
+                    chat_id = msg.get("chat", {}).get("id")
+                    if text.lower() == "/ping":
+                        telegram_send_to(chat_id, "🏓 Pong! V75 bot aktif.")
+                    elif text.lower() in ("/start", "/help"):
+                        telegram_send_to(
+                            chat_id,
+                            "🤖 Bot V7.5 R_75 BBMA/LWMA.\n"
+                            "Untuk menerima signal otomatis, bot harus berada di grup yang sama.\n"
+                            "Ketik /ping untuk cek status bot.",
+                        )
+            except (HTTPError, URLError, TimeoutError, OSError) as exc:
+                log.warning("Telegram polling error: %s", exc)
+                STOP_EVENT.wait(10)
+            except Exception:
+                log.exception("Telegram polling error")
+                STOP_EVENT.wait(10)
+
+    telegram_polling_thread = threading.Thread(
+        target=telegram_polling_worker, name="telegram-polling", daemon=True
+    )
+    telegram_polling_thread.start()
 
     while not STOP_EVENT.is_set():
         try:

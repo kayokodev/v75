@@ -463,7 +463,9 @@ class DerivMarketData:
                         on_error=on_error,
                         on_close=on_close,
                     )
-                    self.tick_app.run_forever(ping_interval=30, ping_timeout=10)
+                    # Deriv requires application-level {"ping": 1}, not protocol-level pings.
+                    # run_forever without ping_interval to avoid protocol-level ping that Deriv drops.
+                    self.tick_app.run_forever()
                 except Exception:
                     log.exception("Tick stream reconnect error")
                 if not STOP_EVENT.is_set():
@@ -471,6 +473,21 @@ class DerivMarketData:
 
         self.tick_thread = threading.Thread(target=runner, name="deriv-ticks", daemon=True)
         self.tick_thread.start()
+
+        # Application-level keepalive: send {"ping": 1} every 30s
+        def keepalive_worker() -> None:
+            while not STOP_EVENT.is_set():
+                time.sleep(30)
+                if STOP_EVENT.is_set():
+                    break
+                if self.tick_app is not None:
+                    try:
+                        self.tick_app.send(json.dumps({"ping": 1}))
+                    except Exception:
+                        pass  # connection may be down; runner will reconnect
+
+        self.keepalive_thread = threading.Thread(target=keepalive_worker, name="deriv-keepalive", daemon=True)
+        self.keepalive_thread.start()
 
     def get_tick(self) -> Optional[Dict[str, Any]]:
         with self.tick_lock:
